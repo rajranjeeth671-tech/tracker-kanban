@@ -10,6 +10,9 @@ import {
   useSensors,
 } from '@dnd-kit/core'
 import { getJobs, removeJob, replaceJobs, saveJob } from './db.js'
+import { addDays, daysBetween, getReminderState, isValidDateOnly, today } from './reminders.js'
+import { getDashboardAnalytics } from './analytics.js'
+import { getOfferComparisons } from './offers.js'
 
 const COLUMNS = [
   { id: 'wishlist', label: 'Wishlist', color: '#818cf8', tint: 'violet' },
@@ -20,6 +23,12 @@ const COLUMNS = [
   { id: 'rejected', label: 'Rejected', color: '#fb7185', tint: 'rose' },
 ]
 
+const CONTACT_TYPES = [
+  { id: 'recruiter', label: 'Recruiter' },
+  { id: 'referral', label: 'Referral' },
+  { id: 'other', label: 'Other' },
+]
+
 const EMPTY_FORM = {
   company: '',
   role: '',
@@ -27,13 +36,33 @@ const EMPTY_FORM = {
   resume: '',
   appliedDate: today(),
   salary: '',
+  offerBenefits: '',
+  offerLocation: '',
+  offerDeadline: '',
   notes: '',
+  followUpDate: '',
+  contacts: [],
   status: 'wishlist',
 }
 
-function today() {
-  const date = new Date()
-  return `${date.getFullYear()}-${String(date.getMonth() + 1).padStart(2, '0')}-${String(date.getDate()).padStart(2, '0')}`
+function emptyContact() {
+  return {
+    name: '',
+    type: 'recruiter',
+    email: '',
+    phone: '',
+    linkedin: '',
+    connection: '',
+  }
+}
+
+function isHttpUrl(value) {
+  try {
+    const url = new URL(value)
+    return url.protocol === 'http:' || url.protocol === 'https:'
+  } catch {
+    return false
+  }
 }
 
 function daysSince(dateString) {
@@ -75,10 +104,41 @@ function Icon({ name, size = 18, className = '' }) {
 function readJobImport(data) {
   if (!Array.isArray(data)) throw new Error('The backup must contain a list of jobs.')
   const validStatuses = new Set(COLUMNS.map(({ id }) => id))
+  const validContactTypes = new Set(CONTACT_TYPES.map(({ id }) => id))
   const jobs = data.map((job) => {
     if (!job || typeof job !== 'object' || !job.company?.trim() || !job.role?.trim() || !validStatuses.has(job.status)) {
       throw new Error('The backup contains a job with missing required fields or an invalid status.')
     }
+    const followUpDate = typeof job.followUpDate === 'string' ? job.followUpDate : ''
+    if (followUpDate && !isValidDateOnly(followUpDate)) {
+      throw new Error('The backup contains an invalid follow-up reminder date.')
+    }
+    const offerDeadline = typeof job.offerDeadline === 'string' ? job.offerDeadline : ''
+    if (offerDeadline && !isValidDateOnly(offerDeadline)) {
+      throw new Error('The backup contains an invalid offer response deadline.')
+    }
+    if (job.contacts !== undefined && !Array.isArray(job.contacts)) {
+      throw new Error('The backup contains invalid contact data.')
+    }
+    const contacts = (job.contacts || []).map((contact) => {
+      if (!contact || typeof contact !== 'object') throw new Error('The backup contains invalid contact data.')
+      const normalized = {
+        name: typeof contact.name === 'string' ? contact.name.trim() : '',
+        type: typeof contact.type === 'string' ? contact.type : '',
+        email: typeof contact.email === 'string' ? contact.email.trim() : '',
+        phone: typeof contact.phone === 'string' ? contact.phone.trim() : '',
+        linkedin: typeof contact.linkedin === 'string' ? contact.linkedin.trim() : '',
+        connection: typeof contact.connection === 'string' ? contact.connection.trim() : '',
+      }
+      const hasDetails = normalized.email || normalized.phone || normalized.linkedin || normalized.connection
+      if (!validContactTypes.has(normalized.type) || (hasDetails && !normalized.name)) {
+        throw new Error('The backup contains a contact with missing or invalid fields.')
+      }
+      if (normalized.linkedin && !isHttpUrl(normalized.linkedin)) {
+        throw new Error('The backup contains an invalid contact LinkedIn URL.')
+      }
+      return normalized
+    }).filter((contact) => contact.name)
     return {
       id: typeof job.id === 'string' && job.id ? job.id : makeId(),
       company: String(job.company).trim(),
@@ -87,7 +147,12 @@ function readJobImport(data) {
       resume: typeof job.resume === 'string' ? job.resume : '',
       appliedDate: typeof job.appliedDate === 'string' ? job.appliedDate : today(),
       salary: typeof job.salary === 'string' ? job.salary : '',
+      offerBenefits: typeof job.offerBenefits === 'string' ? job.offerBenefits : '',
+      offerLocation: typeof job.offerLocation === 'string' ? job.offerLocation : '',
+      offerDeadline,
       notes: typeof job.notes === 'string' ? job.notes : '',
+      followUpDate,
+      contacts,
       status: job.status,
     }
   })
@@ -97,20 +162,36 @@ function readJobImport(data) {
   return jobs
 }
 
-function JobCard({ job, onEdit, onDelete, dragOverlay = false }) {
+function JobCard({ job, onEdit, onDelete, todayDate, dragOverlay = false }) {
   const { attributes, listeners, setNodeRef, transform, isDragging } = useDraggable({ id: job.id })
   const column = COLUMNS.find(({ id }) => id === job.status)
   const age = daysSince(job.appliedDate)
-  const isFollowUpOverdue = job.status === 'follow-up' && age > 2
+  const reminderState = job.status === 'follow-up' ? getReminderState(job.followUpDate, todayDate) : null
+  const isLegacyFollowUpOverdue = job.status === 'follow-up' && !job.followUpDate && age > 2
+  const reminderDays = reminderState ? daysBetween(job.followUpDate, todayDate) : 0
+  const reminderLabel = reminderState === 'overdue'
+    ? `Overdue by ${Math.abs(reminderDays)}d`
+    : reminderState === 'today'
+      ? 'Due today'
+      : reminderState === 'upcoming'
+        ? reminderDays === 1 ? 'Due tomorrow' : `Due in ${reminderDays} days`
+        : ''
   const style = {
     transform: transform ? `translate3d(${transform.x}px, ${transform.y}px, 0)` : undefined,
-    borderLeftColor: isFollowUpOverdue ? '#eab308' : column?.color,
+    borderLeftColor: reminderState === 'overdue'
+      ? '#e45e6d'
+      : (reminderState || isLegacyFollowUpOverdue) ? '#eab308' : column?.color,
   }
+  const reminderClass = reminderState === 'overdue'
+    ? 'job-card-reminder-overdue'
+    : reminderState
+      ? 'job-card-reminder-due'
+      : isLegacyFollowUpOverdue ? 'job-card-follow-up-overdue' : ''
   return (
     <article
       ref={setNodeRef}
       style={style}
-      className={`job-card group ${isFollowUpOverdue ? 'job-card-follow-up-overdue' : ''} ${isDragging && !dragOverlay ? 'job-card-dragging' : ''} ${dragOverlay ? 'job-card-overlay' : ''}`}
+      className={`job-card group ${reminderClass} ${isDragging && !dragOverlay ? 'job-card-dragging' : ''} ${dragOverlay ? 'job-card-overlay' : ''}`}
     >
       <div className="card-topline">
         <div className="company-mark" style={{ backgroundColor: `${column?.color}20`, color: column?.color }}>
@@ -130,6 +211,28 @@ function JobCard({ job, onEdit, onDelete, dragOverlay = false }) {
       </div>
       <h3 className="job-company">{job.company}</h3>
       <p className="job-role">{job.role}</p>
+      {reminderLabel && <p className={`reminder-badge reminder-badge-${reminderState}`}><Icon name="calendar" size={12} />{reminderLabel}</p>}
+      {job.contacts?.length > 0 && (
+        <div className="card-contacts" aria-label="Recruiter and referral contacts">
+          {job.contacts.slice(0, 2).map((contact, index) => (
+            <div className="card-contact" key={`${contact.name}-${index}`}>
+              <div className="card-contact-heading">
+                <strong>{contact.name}</strong>
+                <span>{CONTACT_TYPES.find(({ id }) => id === contact.type)?.label || 'Contact'}</span>
+              </div>
+              {contact.connection && <p className="card-contact-connection" title={contact.connection}>{contact.connection}</p>}
+              {(contact.email || contact.phone || contact.linkedin) && (
+                <div className="card-contact-details">
+                  {contact.email && <a href={`mailto:${contact.email}`} aria-label={`Email ${contact.name}`}>{contact.email}</a>}
+                  {contact.phone && <span>{contact.phone}</span>}
+                  {contact.linkedin && <a href={contact.linkedin} target="_blank" rel="noreferrer">LinkedIn</a>}
+                </div>
+              )}
+            </div>
+          ))}
+          {job.contacts.length > 2 && <span className="more-contacts">+{job.contacts.length - 2} more</span>}
+        </div>
+      )}
       <div className="card-meta">
         {job.resume && <span className="resume-tag" title={job.resume}>{job.resume}</span>}
         <span className="applied-age"><Icon name="calendar" size={13} /> {age === 0 ? 'Today' : `${age}d ago`}</span>
@@ -150,7 +253,7 @@ function JobCard({ job, onEdit, onDelete, dragOverlay = false }) {
   )
 }
 
-function Column({ column, jobs, onEdit, onDelete, sortOrder, onToggleSort, onAdd }) {
+function Column({ column, jobs, onEdit, onDelete, sortOrder, onToggleSort, onAdd, todayDate }) {
   const { setNodeRef, isOver } = useDroppable({ id: column.id })
   return (
     <section className={`kanban-column ${isOver ? 'column-over' : ''}`} aria-label={`${column.label} jobs`}>
@@ -167,7 +270,7 @@ function Column({ column, jobs, onEdit, onDelete, sortOrder, onToggleSort, onAdd
       </div>
       <div className="column-scroll" ref={setNodeRef}>
         <div className="column-cards">
-          {jobs.map((job) => <JobCard key={job.id} job={job} onEdit={onEdit} onDelete={onDelete} />)}
+          {jobs.map((job) => <JobCard key={job.id} job={job} onEdit={onEdit} onDelete={onDelete} todayDate={todayDate} />)}
           {jobs.length === 0 && (
             <div className="empty-column">
               <span className="empty-dot" style={{ backgroundColor: column.color }} />
@@ -182,10 +285,30 @@ function Column({ column, jobs, onEdit, onDelete, sortOrder, onToggleSort, onAdd
 
 function JobModal({ job, initialStatus, resumes, onClose, onSave }) {
   const [form, setForm] = useState(() => job
-    ? { ...EMPTY_FORM, ...job }
+    ? { ...EMPTY_FORM, ...job, contacts: Array.isArray(job.contacts) ? job.contacts : [] }
     : { ...EMPTY_FORM, appliedDate: today(), status: initialStatus || 'wishlist' })
   const [error, setError] = useState('')
   const update = (field) => (event) => setForm((current) => ({ ...current, [field]: event.target.value }))
+
+  function updateContact(index, field, value) {
+    setForm((current) => ({
+      ...current,
+      contacts: current.contacts.map((contact, contactIndex) => contactIndex === index
+        ? { ...contact, [field]: value }
+        : contact),
+    }))
+  }
+
+  function addContact() {
+    setForm((current) => ({ ...current, contacts: [...current.contacts, emptyContact()] }))
+  }
+
+  function removeContact(index) {
+    setForm((current) => ({
+      ...current,
+      contacts: current.contacts.filter((_, contactIndex) => contactIndex !== index),
+    }))
+  }
 
   function submit(event) {
     event.preventDefault()
@@ -197,6 +320,24 @@ function JobModal({ job, initialStatus, resumes, onClose, onSave }) {
       setError('Enter a valid URL starting with http:// or https://.')
       return
     }
+    const contacts = form.contacts
+      .map((contact) => ({
+        ...contact,
+        name: contact.name.trim(),
+        email: contact.email.trim(),
+        phone: contact.phone.trim(),
+        linkedin: contact.linkedin.trim(),
+        connection: contact.connection.trim(),
+      }))
+      .filter((contact) => contact.name || contact.email || contact.phone || contact.linkedin || contact.connection)
+    if (contacts.some((contact) => !contact.name)) {
+      setError('Add a name for each contact with contact details.')
+      return
+    }
+    if (contacts.some((contact) => contact.linkedin && !isHttpUrl(contact.linkedin))) {
+      setError('Enter a valid contact LinkedIn URL starting with http:// or https://.')
+      return
+    }
     onSave({
       ...form,
       id: job?.id || makeId(),
@@ -205,7 +346,11 @@ function JobModal({ job, initialStatus, resumes, onClose, onSave }) {
       url: form.url.trim(),
       resume: form.resume.trim(),
       salary: form.salary.trim(),
+      offerBenefits: form.offerBenefits.trim(),
+      offerLocation: form.offerLocation.trim(),
+      offerDeadline: form.offerDeadline,
       notes: form.notes.trim(),
+      contacts,
     })
   }
 
@@ -243,6 +388,10 @@ function JobModal({ job, initialStatus, resumes, onClose, onSave }) {
               <input type="date" value={form.appliedDate} onChange={update('appliedDate')} />
             </label>
             <label className="form-field">
+              <span>Next follow-up reminder</span>
+              <input type="date" value={form.followUpDate || ''} onChange={update('followUpDate')} />
+            </label>
+            <label className="form-field">
               <span>Status</span>
               <select value={form.status} onChange={update('status')}>
                 {COLUMNS.map(({ id, label }) => <option key={id} value={id}>{label}</option>)}
@@ -252,10 +401,81 @@ function JobModal({ job, initialStatus, resumes, onClose, onSave }) {
               <span>Salary range</span>
               <input value={form.salary} onChange={update('salary')} placeholder="e.g. $150-180K" />
             </label>
+            {form.status === 'offer' && (
+              <section className="offer-details-section form-full" aria-label="Offer details">
+                <div className="offer-details-heading">
+                  <strong>Offer details</strong>
+                  <span>Add the terms you want to compare.</span>
+                </div>
+                <div className="offer-details-grid">
+                  <label className="form-field">
+                    <span>Location</span>
+                    <input value={form.offerLocation || ''} onChange={update('offerLocation')} placeholder="e.g. Remote, New York" />
+                  </label>
+                  <label className="form-field">
+                    <span>Respond by</span>
+                    <input type="date" value={form.offerDeadline || ''} onChange={update('offerDeadline')} />
+                  </label>
+                  <label className="form-field form-full">
+                    <span>Benefits</span>
+                    <textarea rows="2" value={form.offerBenefits || ''} onChange={update('offerBenefits')} placeholder="e.g. Health insurance, equity, 401(k), PTO..." />
+                  </label>
+                </div>
+              </section>
+            )}
             <label className="form-field form-full">
               <span>Notes</span>
               <textarea rows="3" value={form.notes} onChange={update('notes')} placeholder="Recruiter, referral, interview notes..." />
             </label>
+            <section className="contact-form-section form-full" aria-label="Recruiter and referral contacts">
+              <div className="contact-form-heading">
+                <div>
+                  <strong>Recruiter &amp; referral contacts</strong>
+                  <span>Keep track of people connected to this opportunity.</span>
+                </div>
+                <button type="button" className="button button-quiet contact-add-button" onClick={addContact}>
+                  <Icon name="plus" size={14} /> Add contact
+                </button>
+              </div>
+              {(form.contacts || []).map((contact, index) => (
+                <div className="contact-editor" key={index}>
+                  <div className="contact-editor-heading">
+                    <strong>Contact {index + 1}</strong>
+                    <button type="button" className="icon-button danger-hover" onClick={() => removeContact(index)} aria-label={`Remove contact ${index + 1}`} title="Remove contact">
+                      <Icon name="trash" size={15} />
+                    </button>
+                  </div>
+                  <div className="contact-editor-grid">
+                    <label className="form-field">
+                      <span>Name</span>
+                      <input value={contact.name} onChange={(event) => updateContact(index, 'name', event.target.value)} placeholder="e.g. Alex Morgan" />
+                    </label>
+                    <label className="form-field">
+                      <span>Contact type</span>
+                      <select value={contact.type} onChange={(event) => updateContact(index, 'type', event.target.value)}>
+                        {CONTACT_TYPES.map(({ id, label }) => <option key={id} value={id}>{label}</option>)}
+                      </select>
+                    </label>
+                    <label className="form-field">
+                      <span>Email</span>
+                      <input type="email" value={contact.email} onChange={(event) => updateContact(index, 'email', event.target.value)} placeholder="alex@example.com" />
+                    </label>
+                    <label className="form-field">
+                      <span>Phone</span>
+                      <input type="tel" value={contact.phone} onChange={(event) => updateContact(index, 'phone', event.target.value)} placeholder="+1 555 0100" />
+                    </label>
+                    <label className="form-field form-full">
+                      <span>LinkedIn profile</span>
+                      <input type="url" value={contact.linkedin} onChange={(event) => updateContact(index, 'linkedin', event.target.value)} placeholder="https://linkedin.com/in/..." />
+                    </label>
+                    <label className="form-field form-full">
+                      <span>How did you connect?</span>
+                      <input value={contact.connection} onChange={(event) => updateContact(index, 'connection', event.target.value)} placeholder="e.g. Referred by Sam, met at a conference..." />
+                    </label>
+                  </div>
+                </div>
+              ))}
+            </section>
           </div>
           {error && <p className="form-error" role="alert">{error}</p>}
           <div className="modal-footer">
@@ -277,6 +497,7 @@ export default function App() {
   const [darkMode, setDarkMode] = useState(() => localStorage.getItem('orbit-theme') === 'dark')
   const [loading, setLoading] = useState(true)
   const [notice, setNotice] = useState('')
+  const [todayDate, setTodayDate] = useState(today())
   const importRef = useRef(null)
   const sensors = useSensors(
     useSensor(PointerSensor, { activationConstraint: { distance: 6 } }),
@@ -307,12 +528,32 @@ export default function App() {
     return () => window.clearTimeout(timer)
   }, [notice])
 
+  useEffect(() => {
+    const timer = window.setInterval(() => {
+      setTodayDate((current) => {
+        const next = today()
+        return current === next ? current : next
+      })
+    }, 60000)
+    return () => window.clearInterval(timer)
+  }, [])
+
   const resumes = useMemo(() => [...new Set(jobs.map(({ resume }) => resume).filter(Boolean))].sort(), [jobs])
   const filteredJobs = useMemo(() => {
     const query = search.trim().toLowerCase()
     return jobs.filter((job) => !query || job.company.toLowerCase().includes(query) || job.role.toLowerCase().includes(query))
   }, [jobs, search])
   const totalActive = jobs.filter(({ status }) => status !== 'rejected').length
+  const analytics = useMemo(() => getDashboardAnalytics(jobs, todayDate), [jobs, todayDate])
+  const offers = useMemo(() => getOfferComparisons(jobs), [jobs])
+  const followUpReminders = useMemo(() => jobs
+    .filter(({ status, followUpDate }) => status === 'follow-up'
+      && isValidDateOnly(followUpDate)
+      && followUpDate <= addDays(todayDate, 2))
+    .sort((a, b) => a.followUpDate.localeCompare(b.followUpDate)), [jobs, todayDate])
+  const overdueReminders = followUpReminders.filter(({ followUpDate }) => followUpDate < todayDate).length
+  const todayReminders = followUpReminders.filter(({ followUpDate }) => followUpDate === todayDate).length
+  const upcomingReminders = followUpReminders.filter(({ followUpDate }) => followUpDate > todayDate).length
 
   async function persistJob(job) {
     try {
@@ -412,6 +653,112 @@ export default function App() {
           </div>
         </div>
 
+        <section className="analytics-panel" aria-labelledby="analytics-title">
+          <div className="analytics-heading">
+            <div>
+              <h2 id="analytics-title">Application analytics</h2>
+              <p>See how your search is progressing.</p>
+            </div>
+            <span>Last 6 weeks</span>
+          </div>
+          <div className="analytics-layout">
+            <div className="weekly-chart" role="img" aria-label="Applications per week for the last six weeks">
+              {analytics.weeklyApplications.map((week) => {
+                const barHeight = week.count === 0 ? 4 : Math.max(10, (week.count / analytics.maxWeeklyApplications) * 100)
+                return (
+                  <div className="weekly-chart-column" key={week.startDate} aria-label={`Week of ${week.startDate}: ${week.count} applications`}>
+                    <span className="weekly-chart-count">{week.count}</span>
+                    <div className="weekly-chart-track">
+                      <div className="weekly-chart-bar" style={{ height: `${barHeight}%` }} />
+                    </div>
+                    <span className="weekly-chart-label">{week.label}</span>
+                  </div>
+                )
+              })}
+            </div>
+            <div className="analytics-metrics">
+              <div className="analytics-metric">
+                <strong>{analytics.metrics.applications}</strong>
+                <span>Applications sent</span>
+              </div>
+              <div className="analytics-metric">
+                <strong>{analytics.metrics.responseRate}%</strong>
+                <span>Response rate</span>
+                <small>{analytics.metrics.responses} of {analytics.metrics.applications} applications moved past Applied</small>
+              </div>
+              <div className="analytics-metric">
+                <strong>{analytics.metrics.interviews}</strong>
+                <span>In interview</span>
+              </div>
+              <div className="analytics-metric">
+                <strong>{analytics.metrics.offers}</strong>
+                <span>Offers received</span>
+              </div>
+            </div>
+          </div>
+        </section>
+
+        {offers.length > 0 && (
+          <section className="offer-comparison-panel" aria-labelledby="offer-comparison-title">
+            <div className="offer-comparison-heading">
+              <div>
+                <h2 id="offer-comparison-title">Compare offers</h2>
+                <p>Review compensation, benefits, location, and response deadlines side by side.</p>
+              </div>
+              <span className="offer-count">{offers.length} offer{offers.length === 1 ? '' : 's'}</span>
+            </div>
+            <div className="offer-table-scroll">
+              <table className="offer-table">
+                <thead>
+                  <tr>
+                    <th scope="col">Company / role</th>
+                    <th scope="col">Salary</th>
+                    <th scope="col">Location</th>
+                    <th scope="col">Benefits</th>
+                    <th scope="col">Respond by</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {offers.map((offer) => {
+                    const deadlineIsPast = isValidDateOnly(offer.offerDeadline) && offer.offerDeadline < todayDate
+                    return (
+                      <tr key={offer.id}>
+                        <th scope="row">
+                          <span className="offer-company">{offer.company}</span>
+                          <span className="offer-role">{offer.role}</span>
+                        </th>
+                        <td>{offer.salary || <span className="offer-missing">Not set</span>}</td>
+                        <td>{offer.offerLocation || <span className="offer-missing">Not set</span>}</td>
+                        <td className="offer-benefits-cell">{offer.offerBenefits || <span className="offer-missing">Not set</span>}</td>
+                        <td className={deadlineIsPast ? 'offer-deadline-past' : ''}>
+                          {offer.offerDeadline
+                            ? <><time dateTime={offer.offerDeadline}>{new Date(`${offer.offerDeadline}T00:00:00`).toLocaleDateString(undefined, { month: 'short', day: 'numeric', year: 'numeric' })}</time>{deadlineIsPast && <span className="offer-overdue-label">Past deadline</span>}</>
+                            : <span className="offer-missing">Not set</span>}
+                        </td>
+                      </tr>
+                    )
+                  })}
+                </tbody>
+              </table>
+            </div>
+          </section>
+        )}
+
+        {followUpReminders.length > 0 && (
+          <aside className={`reminder-summary ${overdueReminders > 0 ? 'reminder-summary-overdue' : ''}`} aria-label="Follow-up reminders">
+            <div className="reminder-summary-icon"><Icon name="calendar" size={18} /></div>
+            <div className="reminder-summary-copy">
+              <strong>Follow-ups to revisit</strong>
+              <span>{followUpReminders.length} reminder{followUpReminders.length === 1 ? '' : 's'} due or coming up</span>
+            </div>
+            <div className="reminder-summary-counts">
+              {overdueReminders > 0 && <span className="summary-count overdue"><strong>{overdueReminders}</strong> overdue</span>}
+              {todayReminders > 0 && <span className="summary-count due-today"><strong>{todayReminders}</strong> due today</span>}
+              {upcomingReminders > 0 && <span className="summary-count upcoming"><strong>{upcomingReminders}</strong> in next 2 days</span>}
+            </div>
+          </aside>
+        )}
+
         <div className="board-toolbar">
           <div className="board-label"><span className="board-dot" /> APPLICATIONS <span className="board-total">{jobs.length}</span></div>
           <label className="search-box">
@@ -448,11 +795,12 @@ export default function App() {
                     sortOrder={order}
                     onToggleSort={(id) => setSortOrders((current) => ({ ...current, [id]: (current[id] || 'newest') === 'newest' ? 'oldest' : 'newest' }))}
                     onAdd={(status) => setModal({ job: null, status })}
+                    todayDate={todayDate}
                   />
                 )
               })}
             </div>
-            <DragOverlay>{activeJob ? <JobCard job={activeJob} onEdit={() => {}} onDelete={() => {}} dragOverlay /> : null}</DragOverlay>
+            <DragOverlay>{activeJob ? <JobCard job={activeJob} onEdit={() => {}} onDelete={() => {}} todayDate={todayDate} dragOverlay /> : null}</DragOverlay>
           </DndContext>
         )}
         <footer className="board-footer"><span>MADE FOR THE NEXT CHAPTER</span><span>Everything saved locally, just for you.</span></footer>
